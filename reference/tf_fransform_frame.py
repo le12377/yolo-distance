@@ -1,4 +1,26 @@
 #!/usr/bin/env python3
+"""
+YOLO 检测目标的世界坐标转换（参考实现）。
+
+距离定义（全文件统一，不要混用）：
+- D：光轴深度，即相机坐标中的 Zc。尺寸模型 D = fy*H/h、D = fx*W/w
+  求出的就是 D。
+- r：相机光心到目标中心的直线距离，r = D*sqrt(1 + a^2 + b^2)，
+  其中 a = (u-cx)/fx，b = (v-cy)/fy。离轴时 r > D。
+- 本节点只传 D；只有下游明确要求斜距时，才在最后一步换算成 r，
+  并在变量名里写清是 depth_m 还是 range_m。
+
+坐标约定（标准右手系）：
+- 机体坐标 Zb 向上为正。本节点接收的 box_x/box_y/box_z 即机体坐标
+  (xb, yb, zb)，zb 向上为正，直接参与旋转和平移，不再做减法适配。
+  旧版曾用 world_z = drone_z - box_z 且要求上游传 box_z = -zb，
+  该约定已废弃。
+- 世界坐标由里程计四元数转出的完整旋转矩阵 R_wb 计算，
+  p_w = R_wb @ p_b + t_wb，不再只取 yaw。
+- 目标检测点与控制目标点是两回事：本节点发布的 PoseStamped 是
+  检测点叠加 ROS 参数 ~world_offset_x / ~world_offset_z（默认均为 0）
+  得到的控制目标点，两个点分开发布、分别记录。
+"""
 import rospy
 import math
 import re
@@ -6,7 +28,7 @@ import numpy as np
 from geometry_msgs.msg import PoseStamped, Pose
 from std_msgs.msg import String
 import tf
-from tf.transformations import euler_from_quaternion, quaternion_from_euler
+from tf.transformations import euler_from_quaternion, quaternion_from_euler, quaternion_matrix
 from nav_msgs.msg import Odometry
 
 class YOLOToMoveBase:
@@ -48,13 +70,22 @@ class YOLOToMoveBase:
         self.drone_world_y = 0.0
         self.drone_world_z = 0.0
         self.drone_yaw = 0.0
+        # 飞机完整姿态四元数 (x, y, z, w)，用于 R_wb；yaw 只用于日志和目标朝向
+        self.drone_quaternion = (0.0, 0.0, 0.0, 1.0)
+        # 最新里程计的时间戳，用于过期检查
+        self.odom_stamp = None
         
         # 存储不同目标的位置（相对于起飞原点）
         self.targets = {}  # key: 目标名称, value: (x, y, z)
         
-        # 固定的偏移量
-        self.x_offset = 0.1  # X轴固定偏移
-        self.z_offset = 1.3  # Z轴固定偏移
+        # 控制目标点相对检测点的偏移量（ROS 参数，默认均为 0）。
+        # 检测点与控制目标点是两回事：偏移只作用于发布的控制目标，
+        # 不参与检测点的世界坐标计算；需要时用 rosparam 设置，
+        # 例如：rosparam set /yolo_to_move_base/world_offset_x 0.1
+        self.x_offset = rospy.get_param("~world_offset_x", 0.0)
+        self.z_offset = rospy.get_param("~world_offset_z", 0.0)
+        # 里程计时间戳过期阈值（秒），超过则拒绝该帧，避免用旧位姿算新检测
+        self.odom_max_age_sec = rospy.get_param("~odom_max_age_sec", 1.0)
         
         # 发布控制变量
         self.last_publish_time = rospy.Time.now()
@@ -74,19 +105,29 @@ class YOLOToMoveBase:
     def odom_callback(self, msg):
         """处理接收到的无人机位姿数据"""
         try:
-            # 更新飞机位置（相对于起飞原点）
-            self.drone_world_x = msg.pose.pose.position.x
-            self.drone_world_y = msg.pose.pose.position.y
-            self.drone_world_z = msg.pose.pose.position.z
-            
-            # 将四元数转换为欧拉角
+            pos = msg.pose.pose.position
             orientation = msg.pose.pose.orientation
-            euler = euler_from_quaternion([orientation.x, orientation.y, orientation.z, orientation.w])
+            values = (pos.x, pos.y, pos.z,
+                      orientation.x, orientation.y, orientation.z, orientation.w)
+            if not all(math.isfinite(v) for v in values):
+                rospy.logwarn("里程计包含非有限数值，已丢弃该帧")
+                return
+            # 更新飞机位置（相对于起飞原点）
+            self.drone_world_x = pos.x
+            self.drone_world_y = pos.y
+            self.drone_world_z = pos.z
+
+            # 保存完整姿态四元数（x, y, z, w），供世界坐标转换使用
+            self.drone_quaternion = (orientation.x, orientation.y,
+                                     orientation.z, orientation.w)
+            # yaw 仅用于日志和目标朝向，不参与世界坐标旋转
+            euler = euler_from_quaternion(list(self.drone_quaternion))
             self.drone_yaw = euler[2]
-            
+            self.odom_stamp = msg.header.stamp
+
             # 设置标志位
             self.has_odom = True
-            
+
         except Exception as e:
             rospy.logwarn(f"处理无人机位姿数据时出错: {e}")
 
@@ -107,48 +148,69 @@ class YOLOToMoveBase:
             rospy.logerr(f"解析YOLO数据时出错: {e}")
             return None
 
+    @staticmethod
+    def _rotation_matrix_from_quaternion(quaternion):
+        """四元数 (x, y, z, w) 转 3x3 旋转矩阵，自动归一化。"""
+        q = np.asarray(quaternion, dtype=float)
+        if q.shape != (4,) or not np.all(np.isfinite(q)):
+            raise ValueError("四元数必须含四个有限数，顺序为 x, y, z, w")
+        norm = np.linalg.norm(q)
+        if not np.isfinite(norm) or norm == 0:
+            raise ValueError("四元数模长必须为正且有限")
+        return quaternion_matrix(q / norm)[:3, :3]
+
+    @staticmethod
+    def _is_finite_vector(values):
+        return all(math.isfinite(v) for v in values)
+
     def calculate_target_world_position(self, box_x, box_y, box_z):
         """
-        计算目标在世界坐标系（起飞原点）中的绝对位置
-        基于无人机当前位置和目标相对位置计算
+        计算目标在世界坐标系（起飞原点）中的绝对位置。
+        输入 box_x/box_y/box_z 是目标在机体坐标中的相对位置，
+        其中 zb 向上为正（标准右手系），直接参与计算，不做减法适配。
+        使用里程计四元数转出的完整旋转矩阵：
+            p_w = R_wb @ p_b + t_wb
+        输入无效或位姿不可用时返回 None（调用方应丢弃该帧，
+        不要把相对坐标当作世界坐标继续使用）。
         """
+        # 输入校验：拒绝 NaN / Inf
+        if not self._is_finite_vector((box_x, box_y, box_z)):
+            rospy.logwarn("目标相对坐标包含非有限数值，已丢弃该帧")
+            return None
+        # 尚未收到里程计：拒绝该帧
+        if not self.has_odom:
+            rospy.logwarn("尚未收到无人机位姿数据，已丢弃该帧")
+            return None
+        # 里程计过期：拒绝该帧，避免用旧位姿算新检测
+        if self.odom_stamp is not None and not self.odom_stamp.is_zero():
+            age = (rospy.Time.now() - self.odom_stamp).to_sec()
+            if age > self.odom_max_age_sec:
+                rospy.logwarn(
+                    "里程计已过期 %.2f 秒（阈值 %.2f 秒），已丢弃该帧"
+                    % (age, self.odom_max_age_sec))
+                return None
         try:
-            # 检查是否已收到无人机位姿
-            if not self.has_odom:
-                rospy.logwarn("尚未收到无人机位姿数据，使用默认位姿进行坐标计算")
-                return box_x, box_y, box_z
-            
-            # 核心计算：将相对坐标转换为世界坐标
-            # box_x, box_y, box_z 是目标相对于无人机的坐标
-            # 无人机在世界坐标系中的位置是 (drone_world_x, drone_world_y, drone_world_z)
-            # 无人机偏航角是 drone_yaw
-            
-            yaw = self.drone_yaw
-            cos_yaw = math.cos(yaw)
-            sin_yaw = math.sin(yaw)
-            
-            # 将目标相对坐标旋转到世界坐标系方向
-            rotated_x = box_x * cos_yaw - box_y * sin_yaw
-            rotated_y = box_x * sin_yaw + box_y * cos_yaw
-            
-            # 加上无人机在世界坐标系中的位置，得到目标的绝对世界坐标
-            world_x = self.drone_world_x + rotated_x
-            world_y = self.drone_world_y + rotated_y
-            world_z = self.drone_world_z - box_z
-            
-            rospy.loginfo(f"=== 坐标计算 ===")
+            # 完整姿态旋转矩阵（roll、pitch、yaw 都在内），不再只取 yaw
+            R_wb = self._rotation_matrix_from_quaternion(self.drone_quaternion)
+            p_b = np.array([box_x, box_y, box_z], dtype=float)
+            t_wb = np.array([self.drone_world_x, self.drone_world_y,
+                             self.drone_world_z], dtype=float)
+            p_w = R_wb.dot(p_b) + t_wb
+            world_x, world_y, world_z = float(p_w[0]), float(p_w[1]), float(p_w[2])
+
+            rospy.loginfo("=== 坐标计算 ===")
             rospy.loginfo(f"无人机世界坐标: ({self.drone_world_x:.2f}, {self.drone_world_y:.2f}, {self.drone_world_z:.2f})")
-            rospy.loginfo(f"无人机偏航角: {math.degrees(yaw):.2f}°")
+            rospy.loginfo(f"无人机偏航角: {math.degrees(self.drone_yaw):.2f}°")
             rospy.loginfo(f"目标相对坐标: ({box_x:.2f}, {box_y:.2f}, {box_z:.2f})")
-            rospy.loginfo(f"旋转后坐标: ({rotated_x:.2f}, {rotated_y:.2f}, {-box_z:.2f})")
+            rospy.loginfo(f"旋转后坐标: ({p_w[0] - self.drone_world_x:.2f}, {p_w[1] - self.drone_world_y:.2f}, {p_w[2] - self.drone_world_z:.2f})")
             rospy.loginfo(f"目标世界坐标: ({world_x:.2f}, {world_y:.2f}, {world_z:.2f})")
-            rospy.loginfo(f"=================")
-            
+            rospy.loginfo("=================")
+
             return world_x, world_y, world_z
-            
+
         except Exception as e:
             rospy.logerr(f"坐标计算错误: {e}")
-            return box_x, box_y, box_z
+            return None
 
     def broadcast_target_tf(self):
         """广播目标点的TF坐标系"""
@@ -178,9 +240,9 @@ class YOLOToMoveBase:
                 "world"
             )
             
-            # 广播无人机当前姿态
+            # 广播无人机当前姿态（完整四元数，含 roll / pitch / yaw）
             if self.has_odom:
-                quaternion = quaternion_from_euler(0, 0, self.drone_yaw)
+                quaternion = self.drone_quaternion
                 self.tf_broadcaster.sendTransform(
                     (self.drone_world_x, self.drone_world_y, self.drone_world_z),
                     quaternion,
@@ -222,11 +284,16 @@ class YOLOToMoveBase:
                 self.box_y = float(data_dict.get('box_y', 0))
                 self.box_z = float(data_dict.get('box_z', 0))
                 
-                # 计算目标在世界坐标系中的绝对位置
-                world_x, world_y, world_z = self.calculate_target_world_position(
+                # 计算目标在世界坐标系中的绝对位置；
+                # 返回 None 表示该帧被拒绝（无里程计 / 里程计过期 / 数值无效），
+                # 不要把相对坐标当作世界坐标继续使用
+                result = self.calculate_target_world_position(
                     self.box_x, self.box_y, self.box_z
                 )
-                
+                if result is None:
+                    return
+                world_x, world_y, world_z = result
+
                 # 更新目标在世界坐标系中的位置
                 self.target_world_x = world_x
                 self.target_world_y = world_y
@@ -325,7 +392,7 @@ class YOLOToMoveBase:
         # 日志输出
         rospy.loginfo(f"已发布目标 '{self.frame_name}' 到 /move_base_simple/goal")
         rospy.loginfo(f"  目标世界坐标: (x: {self.target_world_x:.2f}, y: {self.target_world_y:.2f}, z: {self.target_world_z:.2f})")
-        rospy.loginfo(f"  固定偏移: (x: +{self.x_offset:.2f}, z: +{self.z_offset:.2f})")
+        rospy.loginfo(f"  目标偏移 (参数 ~world_offset_x / ~world_offset_z): (x: +{self.x_offset:.2f}, z: +{self.z_offset:.2f})")
         rospy.loginfo(f"  最终目标坐标: (x: {goal_msg.pose.position.x:.2f}, y: {goal_msg.pose.position.y:.2f}, z: {goal_msg.pose.position.z:.2f})")
         rospy.loginfo(f"  目标偏航角: {math.degrees(self.drone_yaw):.2f}°")
         
