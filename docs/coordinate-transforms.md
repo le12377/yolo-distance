@@ -248,43 +248,40 @@ $$
 
 ### 5.1 原脚本实际算了什么？
 
-`calculate_target_world_position()` 执行：
+`calculate_target_world_position()` 执行（已改为完整四元数做法）：
 
 ```python
-world_x = drone_world_x + box_x * math.cos(yaw) - box_y * math.sin(yaw)
-world_y = drone_world_y + box_x * math.sin(yaw) + box_y * math.cos(yaw)
-world_z = drone_world_z - box_z
+R_wb = rotation_matrix_from_quaternion(drone_quaternion)  # roll、pitch、yaw 都在内
+p_w = R_wb @ np.array([box_x, box_y, box_z]) + np.array([drone_world_x, drone_world_y, drone_world_z])
 ```
 
-机器人 yaw 来自里程计，目标消息中的 `yaw_angle`、`pitch_angle`、`distance` 只被读取或打印，没有参与这个函数。相机反投影和安装外参需要在上游完成。
+输入 `box_x / box_y / box_z` 是标准右手系机体坐标，`zb` 向上为正，直接参与计算。输入无效（NaN / Inf）、尚未收到里程计或里程计过期（默认 1 秒）时，该函数返回 `None`，调用方丢弃该帧，不再把相对坐标当作世界坐标返回。目标消息中的 `yaw_angle`、`pitch_angle`、`distance` 只被读取或打印，没有参与这个函数。相机反投影和安装外参需要在上游完成。
 
-### 5.2 box_z 的正负号要适配
+### 5.2 box_z 的正负号：直接传向上为正的 zb，不再适配
 
-标准机体坐标 `Zb` 向上为正，而原脚本使用减法。因此沿用原脚本且机体近似水平时，需要传入：
+标准机体坐标 `Zb` 向上为正，脚本直接接收：
 
 ```python
 box_x = xb
 box_y = yb
-box_z = -zb
+box_z = zb  # 向上为正
 ```
 
-本例应传 `(2.1, -0.4, 0.16)`，原脚本才能得到 `(1.4, 4.1, 1.34)`。如果直接传向上为正的 `zb=-0.16`，原脚本会算出 `1.5-(-0.16)=1.66 m`，高度方向反了。
-
-这个符号适配三元组不应当作标准右手机体 TF 坐标系使用，也不能弥补原脚本忽略 roll、pitch 的限制。
+本例传 `(2.1, -0.4, -0.16)`，得到 `(1.4, 4.1, 1.34)`。旧版曾用 `world_z = drone_z - box_z` 且要求上游传 `box_z = -zb`，该约定已废弃；按旧约定传 `(2.1, -0.4, 0.16)` 会算出高度 `1.66 m`，方向反了。
 
 ### 5.3 世界原点与偏移量
 
 原脚本复制里程计数值，却把输出参考帧固定写为 `world`；没有自动转换 `odom → world`，也没有记录或重置起飞原点。只有输入里程计确实与该 `world` 同原点、同轴向时，解释才成立。
 
-它发布目标时还加了两个固定偏移：
+它发布目标时可叠加两个 ROS 参数偏移（默认均为 0）：
 
 ```python
-final_x = world_x + 0.1
+final_x = world_x + rospy.get_param("~world_offset_x", 0.0)
 final_y = world_y
-final_z = world_z + 1.3
+final_z = world_z + rospy.get_param("~world_offset_z", 0.0)
 ```
 
-所以本例检测点 `(1.4,4.1,1.34)` 对应发布点 `(1.5,4.1,2.64)`。**相机安装偏移、检测目标坐标、控制目标偏移是三项不同的量。** 原脚本的偏移加在世界轴上，不随机体 yaw 旋转，也不是相机外参。检测到一个点，并不能自动推断应该飞到或停在这个点。
+默认参数下，本例检测点 `(1.4,4.1,1.34)` 对应的发布点也是 `(1.4,4.1,1.34)`；只有显式设置 `~world_offset_x:=0.1 ~world_offset_z:=1.3` 时，发布点才是 `(1.5,4.1,2.64)`。**相机安装偏移、检测目标坐标、控制目标偏移是三项不同的量。** 该偏移加在世界轴上，不随机体 yaw 旋转，也不是相机外参。检测到一个点，并不能自动推断应该飞到或停在这个点。
 
 <a id="worked-example"></a>
 
@@ -564,13 +561,13 @@ RViz 的 Fixed Frame 设为 `world`，添加 PointStamped 显示并订阅 `/tuto
 | --- | --- | --- | --- |
 | 订阅 | `/yolov8_set_param` | `std_msgs/String` | 目标相对三维坐标及检测信息 |
 | 订阅 | `/mavros/local_position/odom` | `nav_msgs/Odometry` | 机器人位置和姿态 |
-| 发布 | `/move_base_simple/goal` | `geometry_msgs/PoseStamped` | 带固定偏移的目标，`frame_id=world` |
+| 发布 | `/move_base_simple/goal` | `geometry_msgs/PoseStamped` | 检测点叠加参数偏移（默认 0）的控制目标，`frame_id=world` |
 | 广播 | `/tf` | TF 变换 | `world` 下的目标与机器人坐标系 |
 
 `String.data` 的格式是逗号分隔的 `key:value`，不是 JSON：
 
 ```text
-center_x:440,center_y:300,frame_name:gate,distance:2.04939,yaw_angle:11.30993,pitch_angle:-5.71059,box_x:2.0,box_y:-0.4,box_z:0.2
+center_x:440,center_y:300,frame_name:gate,distance:2.04939,yaw_angle:11.30993,pitch_angle:-5.71059,box_x:2.0,box_y:-0.4,box_z:-0.2
 ```
 
 其中 `distance` 和角度字段仅作为检测元数据存储、打印。本例的角度分别表示像素相对光轴的水平/垂直角，不是机体的姿态。真正参与目标位置计算的是 `box_x / box_y / box_z` 与里程计。
@@ -578,15 +575,15 @@ center_x:440,center_y:300,frame_name:gate,distance:2.04939,yaw_angle:11.30993,pi
 | TF 子坐标系 | 含义 |
 | --- | --- |
 | `target_original` | 原始目标的世界坐标，单位四元数 |
-| `target_final` | 叠加固定偏移后的世界坐标，单位四元数 |
-| `drone_current` | 机器人位置和仅包含 yaw 的姿态 |
+| `target_final` | 叠加参数偏移（默认 0）后的世界坐标，单位四元数 |
+| `drone_current` | 机器人位置和完整姿态四元数 |
 | `target_<序号>_<frame_name>` | 按类别名称存储的历史目标位置 |
 
 目标 TF 的姿态是单位四元数，而发布的 `PoseStamped` 朝向跟随机器人当前 yaw，两者的方向信息不同。相同 `frame_name` 会覆盖旧位置，不是逐帧累积独立目标。
 
 ## 9. 在独立 ROS Master 中演示原脚本
 
-本节单独演示原脚本，使用不含相机安装偏移的输入 `(box_x, box_y, box_z) = (2, -0.4, 0.2)`，因此结果与第 6、7 节包含安装偏移的例子不同。以下命令使用独立端口，并将目标输出重映射到 `/tutorial/goal`，适合先验证数值和 RViz 可视化。它们不会启动 MAVROS、检测器或导航控制器。
+本节单独演示原脚本，使用不含相机安装偏移的输入 `(box_x, box_y, box_z) = (2, -0.4, -0.2)`（`zb` 向上为正），因此结果与第 6、7 节包含安装偏移的例子不同。以下命令使用独立端口，并将目标输出重映射到 `/tutorial/goal`，适合先验证数值和 RViz 可视化。它们不会启动 MAVROS、检测器或导航控制器。
 
 先下载仓库并进入项目根目录。在下面每个新终端中，先执行：
 
@@ -606,8 +603,11 @@ roscore -p 11321
 
 ```bash
 /usr/bin/python3 reference/tf_fransform_frame.py \
-  /move_base_simple/goal:=/tutorial/goal
+  /move_base_simple/goal:=/tutorial/goal \
+  _world_offset_x:=0.1 _world_offset_z:=1.3
 ```
+
+上面显式设置了偏移参数，是为了复现旧演示的发布点 `(1.5, 4.0, 2.6)`；不设参数时，`target_final` 与 `target_original` 相同，都是 `(1.4, 4.0, 1.3)`。
 
 **终端 C：持续提供演示里程计。** 世界位置为 `(1, 2, 1.5)`，四元数对应 yaw 为 90°；四元数顺序为 `x, y, z, w`。
 
@@ -626,7 +626,7 @@ rostopic echo -n 1 /tutorial/goal
 
 ```bash
 rostopic pub -1 /yolov8_set_param std_msgs/String \
-  '{data: "center_x:440,center_y:300,frame_name:gate,distance:2.04939,yaw_angle:11.30993,pitch_angle:-5.71059,box_x:2.0,box_y:-0.4,box_z:0.2"}'
+  '{data: "center_x:440,center_y:300,frame_name:gate,distance:2.04939,yaw_angle:11.30993,pitch_angle:-5.71059,box_x:2.0,box_y:-0.4,box_z:-0.2"}'
 ```
 
 目标输出应为 `frame_id: world`，位置约 `(1.5, 4.0, 2.6)`，姿态约 `(0, 0, 0.707107, 0.707107)`。启动后首次发布可能等待至多约 8 秒，这是原脚本的发布节流逻辑。
@@ -646,20 +646,20 @@ rosrun tf tf_echo world target_final
 
 | 检查项 | 原脚本行为及影响 |
 | --- | --- |
-| 高度符号 | `world_z = drone_z - box_z`，上游若采用向上为正，需要先适配 |
-| 完整姿态 | 只使用 yaw；明显倾斜时，使用完整四元数对应的旋转矩阵 |
+| 高度符号 | 标准右手系，`zb` 向上为正直接参与 `p_w = R_wb @ p_b + t_wb`；旧的减法约定已废弃 |
+| 完整姿态 | 使用里程计四元数转出的完整旋转矩阵 `R_wb`，roll / pitch / yaw 都在内 |
 | 相机外参 | 未计算，需由上游补齐安装旋转和平移 |
 | 参考坐标系 | 未读取、校验或变换里程计的 `header.frame_id`，输出固定标记为 `world` |
-| 时间同步 | 使用最新保存的里程计，检测字符串没有时间戳；运动时可能错配 |
-| 尚未收到里程计 | 直接返回相对坐标作为世界坐标，而非拒绝该目标；`has_odom` 也不会检查位姿是否过期 |
-| 字段校验 | 缺少数值字段时默认填 0，没有拒绝 NaN、Inf 或不合理深度 |
-| 目标偏移 | 固定叠加世界 X 方向 `0.1 m`、Z 方向 `1.3 m`，不是通用参数 |
+| 时间同步 | 使用最新保存的里程计并检查时间戳，过期（默认 1 秒）则丢弃该帧；检测字符串没有时间戳，运动时仍可能错配 |
+| 尚未收到里程计 | 拒绝该帧，不返回相对坐标；同时检查位姿是否过期 |
+| 字段校验 | 目标相对坐标与里程计含 NaN / Inf 时拒绝该帧；缺少数值字段时仍默认填 0，应在上游补齐校验 |
+| 目标偏移 | ROS 参数 `~world_offset_x` / `~world_offset_z`，默认均为 0；检测点与控制目标点分开发布 |
 | 发布间隔 | 目标发布由回调和一次性定时器节流，间隔意图为 8 秒；TF 主循环约 10 Hz |
 | 定时器与并发 | 延迟发布时读取当前共享目标；多次检测可能覆盖待发布目标，线程间没有加锁，严格频率和一致快照需要另行处理 |
 | 初始 TF | 启动后即广播零值目标及带偏移目标，并不表示已完成有效检测 |
 | 目标身份 | 字典按 `frame_name` 覆盖，不能区分同类别的多个实例；名称也未进行 TF 标识符清理 |
 
-以上是参考代码的实际边界，本仓库保留原实现，未将这些行为描述为已经修复。更通用的实现应统一使用右手坐标系，携带时间戳和 frame ID，并通过 TF 查询检测时刻的完整外参及位姿。
+以上是参考代码的实际边界；其中高度符号、完整姿态、里程计过期检查、字段校验和目标偏移五项已按上表改为新版行为，其余项（相机外参、参考坐标系、时间同步、发布间隔、定时器与并发、初始 TF、目标身份）仍是原实现。更通用的实现应统一使用右手坐标系，携带时间戳和 frame ID，并通过 TF 查询检测时刻的完整外参及位姿。
 
 ## 11. 仓库内容与参考资料
 
@@ -669,10 +669,10 @@ yolo-distance/
 ├── docs/
 │   └── coordinate-transforms.md       # 三维坐标转换与 ROS 演示
 └── reference/
-    └── tf_fransform_frame.py          # 原始参考脚本，保留原文件名与实现
+    └── tf_fransform_frame.py          # 参考脚本，已按第 5 节改为完整四元数做法
 ```
 
-原脚本 SHA-256（按仓库中的 LF 换行计算；Windows 下若被 Git 转成 CRLF，哈希会不同）：`0215c7652c5e730670e2f4d5256eb7d20c7293250547c87e2d1be9ffab6f558f`。
+脚本 SHA-256（按仓库中的 LF 换行计算；Windows 下若被 Git 转成 CRLF，哈希会不同）：`ef1957484ed4d57c1d5c5afa2b3aac98815cf70f6d9287b1c067d95f78e7137f`。
 
 - [ROS REP-103：单位与坐标轴约定](https://www.ros.org/reps/rep-0103.html)
 - [sensor_msgs/CameraInfo：光学坐标、内参、畸变及校正投影](https://docs.ros.org/en/noetic/api/sensor_msgs/html/msg/CameraInfo.html)
