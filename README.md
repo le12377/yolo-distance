@@ -153,7 +153,7 @@ $$
 **1. 像素 → 相机光学系（`camera_optical_frame`，X 右 / Y 下 / Z 前）**
 
 $$
-\mathbf{p}_c = D \begin{bmatrix} (u - c_x)/f_x \\ (v - c_y)/f_y \\ 1 \end{bmatrix}
+X_c = \frac{u - c_x}{f_x} D, \qquad Y_c = \frac{v - c_y}{f_y} D, \qquad Z_c = D
 $$
 
 若上游给的是斜距 `r`，须先归一化视线再乘 `r`，详见 [两种反投影对比](docs/coordinate-transforms.md#pixel-to-camera)。
@@ -161,7 +161,7 @@ $$
 **2. 相机系 → 机体坐标（`base_link`，X 前 / Y 左 / Z 上）**
 
 $$
-\mathbf{p}_b = R_{bc}\,\mathbf{p}_c + \mathbf{t}_{bc}
+\mathbf{p}_b = R_{bc}\mathbf{p}_c + \mathbf{t}_{bc}
 $$
 
 水平前视无倾角时，纯轴映射为 `(Zc, -Xc, -Yc)` 再叠加光心安装平移 `t_bc`。
@@ -169,7 +169,7 @@ $$
 **3. 机体坐标 → 世界坐标（`world` / `map` / `odom`）**
 
 $$
-\mathbf{p}_w = R_{wb}\,\mathbf{p}_b + \mathbf{t}_{wb}
+\mathbf{p}_w = R_{wb}\mathbf{p}_b + \mathbf{t}_{wb}
 $$
 
 旋转矩阵 `R_wb` 应由完整姿态四元数算出，仅用 `yaw` 在俯仰/滚转时会产生误差。
